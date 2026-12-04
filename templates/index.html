@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231d4ed8'/%3E%3Cpath d='M5 3.5v9l7-4.5z' fill='white'/%3E%3C/svg%3E">
+  <title>交换机相机帧提前转发演练台 · 直通 vs 收齐再发</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <svg class="brand-icon" viewBox="0 0 48 48" aria-hidden="true">
+        <rect x="4" y="10" width="40" height="28" rx="5" fill="#1e293b" stroke="#60a5fa" stroke-width="2"/>
+        <circle cx="14" cy="24" r="3.2" fill="#34d399"/>
+        <circle cx="24" cy="24" r="3.2" fill="#fbbf24"/>
+        <circle cx="34" cy="24" r="3.2" fill="#f87171"/>
+        <path d="M10 38 L10 42 M38 38 L38 42" stroke="#60a5fa" stroke-width="2.4" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <h1>交换机相机帧提前转发演练台</h1>
+        <p>两条入线 × 一条出线 · 共享缓冲槽 · 同批帧对比「边收边发（直通）」与「收齐再发（存储转发）」</p>
+      </div>
+    </div>
+    <div class="topbar-tags">
+      <span>首字节计时</span><span>帧头 14 字节</span><span>离散事件仿真</span>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- ① 参数 -->
+  <section class="card" id="params-card">
+    <div class="card-head">
+      <h2><span class="step-no">1</span>链路速率与共享缓冲</h2>
+      <span class="hint">速率单位 Mbps（可填小数）；到达时刻单位 ms，1 ms = 1000 µs</span>
+    </div>
+    <div class="param-grid">
+      <label class="field">
+        <span>入线 A 速率</span>
+        <div class="input-suffix">
+          <input id="rate-a" type="number" min="0.001" step="any" value="100" inputmode="decimal">
+          <em>Mbps</em>
+        </div>
+      </label>
+      <label class="field">
+        <span>入线 B 速率</span>
+        <div class="input-suffix">
+          <input id="rate-b" type="number" min="0.001" step="any" value="100" inputmode="decimal">
+          <em>Mbps</em>
+        </div>
+      </label>
+      <label class="field">
+        <span>出线速率</span>
+        <div class="input-suffix">
+          <input id="rate-e" type="number" min="0.001" step="any" value="100" inputmode="decimal">
+          <em>Mbps</em>
+        </div>
+      </label>
+      <label class="field">
+        <span>共享缓冲槽数</span>
+        <div class="input-suffix">
+          <input id="slots" type="number" min="1" max="10000" step="1" value="4" inputmode="numeric">
+          <em>槽 / 每帧占 1 槽</em>
+        </div>
+      </label>
+      <fieldset class="field field-policy">
+        <legend>槽满处置策略</legend>
+        <div class="seg" id="policy-seg">
+          <label class="seg-opt">
+            <input type="radio" name="policy" value="drop_new" checked>
+            <span><b>丢新帧</b><small>尾丢弃：槽满时新到帧直接丢</small></span>
+          </label>
+          <label class="seg-opt">
+            <input type="radio" name="policy" value="evict_old">
+            <span><b>抢占旧帧</b><small>丢掉最旧的、尚未开传的帧来接新帧</small></span>
+          </label>
+        </div>
+      </fieldset>
+    </div>
+    <div class="actions">
+      <button id="btn-run" class="btn primary" type="button">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 1.5v13l11-6.5z" fill="currentColor"/></svg>
+        运行演练：两种模式同批对比
+      </button>
+      <button id="btn-sample" class="btn" type="button">载入样例批次</button>
+      <button id="btn-clear" class="btn ghost" type="button">清空帧表</button>
+      <span id="run-status" class="run-status" role="status" aria-live="polite"></span>
+    </div>
+    <div id="error-box" class="error-box" hidden></div>
+  </section>
+
+  <!-- ② 帧录入 -->
+  <section class="card">
+    <div class="card-head">
+      <h2><span class="step-no">2</span>按入口填写相机帧批次</h2>
+      <span class="hint">每行一帧：首字节到达时刻、字节数、CRC 是否正确；同一入口的帧接收时段不得重叠</span>
+    </div>
+    <div class="ports-grid">
+      <div class="port-panel" data-port="A">
+        <div class="port-head">
+          <span class="port-dot port-a"></span>
+          <h3>入口 A</h3>
+          <span class="port-count" id="count-A">0 帧</span>
+        </div>
+        <div class="table-wrap">
+          <table class="frame-table">
+            <thead>
+              <tr><th class="col-idx">#</th><th>首字节到达 (ms)</th><th>帧长 (字节)</th><th>CRC 结果</th><th class="col-op"></th></tr>
+            </thead>
+            <tbody id="tbody-A"></tbody>
+          </table>
+        </div>
+        <button class="btn add-btn" data-add="A" type="button">＋ 添加 A 帧</button>
+      </div>
+      <div class="port-panel" data-port="B">
+        <div class="port-head">
+          <span class="port-dot port-b"></span>
+          <h3>入口 B</h3>
+          <span class="port-count" id="count-B">0 帧</span>
+        </div>
+        <div class="table-wrap">
+          <table class="frame-table">
+            <thead>
+              <tr><th class="col-idx">#</th><th>首字节到达 (ms)</th><th>帧长 (字节)</th><th>CRC 结果</th><th class="col-op"></th></tr>
+            </thead>
+            <tbody id="tbody-B"></tbody>
+          </table>
+        </div>
+        <button class="btn add-btn" data-add="B" type="button">＋ 添加 B 帧</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ③ 结果 -->
+  <section id="results" hidden>
+    <section class="card">
+      <div class="card-head">
+        <h2><span class="step-no">3</span>两模式对比概览</h2>
+        <span class="hint">坏帧在直通下可能已占用出口；存储转发下坏帧在 CRC 确认时即弃</span>
+      </div>
+      <div id="compare-callout" class="callout"></div>
+      <div class="kpi-grid" id="kpi-grid"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head card-head-tabs">
+        <h2><span class="step-no">4</span>逐帧时序图与明细表</h2>
+        <div class="tabs" id="mode-tabs" role="tablist">
+          <button class="tab active" data-mode="cut" role="tab" aria-selected="true" type="button">边收边发（直通）</button>
+          <button class="tab" data-mode="saf" role="tab" aria-selected="false" type="button">收齐再发（存储转发）</button>
+        </div>
+      </div>
+      <div id="tab-panel"></div>
+    </section>
+  </section>
+
+  <!-- 模型说明 -->
+  <section class="card notes-card">
+    <details open>
+      <summary>仿真模型与计时约定（演练口径）</summary>
+      <div class="notes-grid">
+        <ul>
+          <li><b>计时起点：</b>每帧以首字节到达时刻为准；帧头按 <b>14 字节</b>计算，帧头收齐时刻 = 到达 + 14×8 ÷ 入口线速。</li>
+          <li><b>同口不重叠：</b>同一入口相邻帧的接收区间 [首字节到达, 整帧收齐] 不得相交，否则页面报错并指出冲突帧。</li>
+          <li><b>两种转发：</b>收齐再发以整帧收齐为可发时刻；边收边发以 14 字节帧头收齐为可发时刻。</li>
+        </ul>
+        <ul>
+          <li><b>出口调度：</b>出口单帧非抢占、按各帧可发时刻先后逐帧转发；一旦开传，无论哪种模式都按出口线速把整帧连续发完。</li>
+          <li><b>CRC 与坏帧：</b>CRC 要整帧收齐才知道。坏帧未开传即在收齐时刻丢弃；已开传则继续占满出口发送时长，发完后由接收端丢弃。</li>
+          <li><b>槽位：</b>每帧从首字节到达起占 1 个共享槽，丢弃或出口发完才释放；同一时刻释放的槽，同刻到达的新帧可立即使用。</li>
+          <li><b>满槽：</b>可丢新帧（尾丢弃），也可抢占一帧未开传的最旧旧帧；若在槽帧全部已开传，则抢占策略下仍只能丢新帧。</li>
+        </ul>
+      </div>
+    </details>
+  </section>
+
+  <footer class="footer">
+    <span>交换机相机帧提前转发演练台 · Flask + 原生 SVG/JS，无外部依赖</span>
+    <span>仿真引擎 <code>simcore.py</code> 使用 Fraction 精确计时与离散事件调度</span>
+  </footer>
+</main>
+
+<script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</body>
+</html>

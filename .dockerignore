@@ -1,0 +1,14 @@
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+/tmp/
+tests/
+scripts/
+README.md
+*.md
+.DS_Store
