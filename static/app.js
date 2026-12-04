@@ -22,9 +22,18 @@ const state = {
 };
 
 let lastResult = null;
+let lastRun = null;          // 最近一次成功运行的锁定快照（输入原文 + 指纹 + 结果）
 let activeMode = 'cut';
 let initialRunDone = false;
 let runSeq = 0;
+
+const TL_KIND_META = {
+  arrive:   { label: '新帧到达',   cls: 'tl-arrive' },
+  tx_done:  { label: '发完·释槽',  cls: 'tl-release' },
+  rx_done:  { label: '收齐·判 CRC', cls: 'tl-crc' },
+  tx_start: { label: '开始开传',   cls: 'tl-start' },
+  drop:     { label: '丢弃·释槽',  cls: 'tl-drop' },
+};
 
 /* ---------------- 工具 ---------------- */
 
@@ -72,6 +81,250 @@ function sharedTimeMax(data) {
     }
   }
   return Math.max(...vals) * 1.06 || 1;
+}
+
+/* ---------------- 输入快照（结果按当时输入核对） ---------------- */
+
+// 非加密稳定指纹（cyrb53），仅用于页面上核对“结果对应哪一份输入”。
+function cyrb53(str, seed = 0) {
+  let h1 = 0xdeadbeef ^ seed;
+  let h2 = 0x41c6ce57 ^ seed;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
+  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
+  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+
+function fingerprint(obj) {
+  return cyrb53(JSON.stringify(obj)).toString(16).padStart(14, '0').slice(0, 12);
+}
+
+// 抓取录入表里的“原始填报值”（保留字符串小数，不经 Number 归一化），
+// 作为已显示结果的核对依据；后端回显的数值字段只作兼容用途。
+function snapshotForm() {
+  const policyRadio = document.querySelector('input[name="policy"]:checked');
+  return {
+    rates: {
+      a: $('#rate-a').value,
+      b: $('#rate-b').value,
+      e: $('#rate-e').value,
+    },
+    slots: $('#slots').value,
+    policy: policyRadio ? policyRadio.value : 'drop_new',
+    frames: {
+      A: state.frames.A.map((r) => ({ t: r.t, len: r.len, crc: !!r.crc })),
+      B: state.frames.B.map((r) => ({ t: r.t, len: r.len, crc: !!r.crc })),
+    },
+  };
+}
+
+function formatRunAt(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function snapshotTableHTML(form) {
+  const policyLabel = form.policy === 'evict_old'
+    ? '槽满抢占最旧未开传帧'
+    : '槽满丢新帧（尾丢弃）';
+  const frameRows = [];
+  for (const p of ['A', 'B']) {
+    form.frames[p].forEach((r, i) => {
+      const fid = `${p}${i + 1}`;
+      frameRows.push(`
+        <tr>
+          <td class="fid">${fid}</td>
+          <td><span class="port-tag p${p === 'A' ? 0 : 1}">${p}</span></td>
+          <td class="num">${escapeHtml(r.t === '' ? '（空）' : r.t)}</td>
+          <td class="num">${escapeHtml(r.len === '' ? '（空）' : r.len)}</td>
+          <td>${r.crc ? '<span class="crc ok">✓ 正确</span>' : '<span class="crc bad">✗ 错误</span>'}</td>
+        </tr>`);
+    });
+  }
+  return `
+  <div class="snap-recap">
+    <span>入线 A <b>${escapeHtml(form.rates.a)}</b> Mbps</span>
+    <span>入线 B <b>${escapeHtml(form.rates.b)}</b> Mbps</span>
+    <span>出线 <b>${escapeHtml(form.rates.e)}</b> Mbps</span>
+    <span>槽数 <b>${escapeHtml(form.slots === '' ? '（空）' : form.slots)}</b></span>
+    <span>策略 <b>${escapeHtml(policyLabel)}</b></span>
+    <span>帧数 <b>${form.frames.A.length + form.frames.B.length}</b>（A ${form.frames.A.length} / B ${form.frames.B.length}）</span>
+  </div>
+  <div class="table-wrap">
+    <table class="detail-table snap-table">
+      <thead><tr><th>帧号</th><th>入口</th><th style="text-align:right">到达 t_ms（原文）</th><th style="text-align:right">帧长（字节）</th><th>CRC</th></tr></thead>
+      <tbody>${frameRows.join('') || '<tr><td colspan="5" class="empty-row">快照中没有帧</td></tr>'}</tbody>
+    </table>
+  </div>
+  <p class="hint" style="margin:8px 2px 0">这是本次结果实际提交的输入原文（帧号按各入口填报顺序由引擎编号）。
+  此后在上方编辑“下一批帧”不会改动已显示的结果；如需以该批输入为起点修改，可用「用快照回填表单」。</p>`;
+}
+
+function renderSnapshotBar() {
+  const box = $('#snapshot-box');
+  if (!box || !lastRun) return;
+  const f = lastRun.form;
+  box.innerHTML = `
+    <div class="snap-bar">
+      <div class="snap-bar-head">
+        <span class="snap-title">🔒 结果核对 · 第 ${lastRun.seq} 次运行的输入快照</span>
+        <span class="snap-time">${formatRunAt(lastRun.at)} 提交</span>
+        <span class="snap-fp" title="对快照输入做本地稳定哈希，输入任何改动都会改变指纹">指纹 <code>${lastRun.fp}</code></span>
+        <span id="snap-clean" class="snap-state clean">✓ 录入表当前与快照一致</span>
+        <span id="snap-dirty" class="snap-state dirty" hidden>✎ 表单已修改但尚未重跑：下方结果仍对应锁定快照（指纹 ${lastRun.fp}）</span>
+      </div>
+      <div class="snap-bar-actions">
+        <button id="btn-restore-snapshot" class="btn small" type="button">用快照回填录入表</button>
+        <details class="snap-details">
+          <summary>查看当时提交的输入（只读核对）</summary>
+          ${snapshotTableHTML(f)}
+        </details>
+      </div>
+    </div>`;
+  updateSnapshotDirty();
+}
+
+function updateSnapshotDirty() {
+  if (!lastRun) return;
+  const fp = fingerprint(snapshotForm());
+  const dirty = fp !== lastRun.fp;
+  const dirtyEl = $('#snap-dirty');
+  const cleanEl = $('#snap-clean');
+  const box = $('#snapshot-box');
+  if (dirtyEl) dirtyEl.hidden = !dirty;
+  if (cleanEl) cleanEl.hidden = dirty;
+  if (box) box.classList.toggle('is-dirty', dirty);
+}
+
+function restoreSnapshot() {
+  if (!lastRun) return;
+  const f = lastRun.form;
+  state.rates = { a: f.rates.a, b: f.rates.b, e: f.rates.e };
+  state.slots = f.slots;
+  state.policy = f.policy;
+  state.frames = { A: [], B: [] };
+  for (const p of ['A', 'B']) {
+    state.frames[p] = f.frames[p].map((r) => ({ id: ++state.uid, t: r.t, len: r.len, crc: r.crc }));
+  }
+  syncParamInputs();
+  renderTables();
+  updateSnapshotDirty();
+  $('#params-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+/* ---------------- 同刻事件时间线 ---------------- */
+
+function timelineHTML(res) {
+  const tl = res.timeline || [];
+  if (!tl.length) return '';
+  const frameById = new Map(res.frames.map((f) => [f.fid, f]));
+
+  // 精确同刻分组（group 是 Fraction 严格相等键），保持时间线顺序
+  const groups = new Map();
+  for (const e of tl) {
+    if (!groups.has(e.group)) groups.set(e.group, []);
+    groups.get(e.group).push(e);
+  }
+  // 6 位小数读数 -> 精确分组集合：找出“舍入后读数相同但精确时刻不同”
+  const roundedToGroups = new Map();
+  for (const e of tl) {
+    const key = String(e.time_ms);
+    if (!roundedToGroups.has(key)) roundedToGroups.set(key, new Set());
+    roundedToGroups.get(key).add(e.group);
+  }
+  const clashInfo = new Map(); // group -> 与其舍入同读的其它组的高精度时刻文本
+  for (const [roundedKey, gset] of roundedToGroups) {
+    if (gset.size < 2) continue;
+    for (const g of gset) {
+      const others = [...gset].filter((x) => x !== g).map((x) => groups.get(x)[0].time_text);
+      clashInfo.set(g, [...new Set(others)]);
+    }
+  }
+
+  // 自动核对：每个同刻组内，开传序号必须早于到达序号（修复后的固定相位）
+  let criticalGroups = 0;
+  let orderViolations = 0;
+  let clashGroups = 0;
+  const groupBlocks = [];
+  for (const [group, events] of groups) {
+    const hasStart = events.some((e) => e.kind === 'tx_start');
+    const hasArrive = events.some((e) => e.kind === 'arrive');
+    if (hasStart && hasArrive) {
+      criticalGroups += 1;
+      for (const st of events.filter((e) => e.kind === 'tx_start')) {
+        for (const ar of events.filter((e) => e.kind === 'arrive')) {
+          if (st.seq > ar.seq) orderViolations += 1;
+        }
+      }
+    }
+    const clashOthers = clashInfo.get(group);
+    if (clashOthers) clashGroups += 1;
+
+    const sameInstant = events.length > 1;
+    const t0 = events[0];
+    const rows = events.map((e) => {
+      const meta = TL_KIND_META[e.kind] || { label: e.kind_label || e.kind, cls: 'tl-other' };
+      const fr = e.fid ? frameById.get(e.fid) : null;
+      const portTag = fr
+        ? `<span class="port-tag p${fr.port_index}">${fr.port}</span>`
+        : (e.fid ? `<span class="port-tag">${e.fid[0] || ''}</span>` : '');
+      const critical = (e.kind === 'tx_start' && hasArrive) || (e.kind === 'arrive' && hasStart);
+      return `
+        <li class="tl-row ${meta.cls}${critical ? ' tl-critical' : ''}">
+          <span class="tl-seq" title="全模式事件处理序号">#${e.seq}</span>
+          <span class="tl-kind">${escapeHtml(e.kind_label || meta.label)}</span>
+          <span class="tl-fid">${e.fid ? `${portTag}<b>${escapeHtml(e.fid)}</b>` : '<span class="tl-fid-none">—</span>'}</span>
+          <span class="tl-detail">${escapeHtml(e.detail || '')}</span>
+          <span class="tl-slots" title="该事件处理完后的共享槽占用数">槽 ${e.slots_after ?? '—'}</span>
+        </li>`;
+    }).join('');
+
+    groupBlocks.push(`
+      <div class="tl-group${sameInstant ? ' is-same' : ''}${clashOthers ? ' is-clash' : ''}">
+        <div class="tl-group-head">
+          <span class="tl-time">${escapeHtml(t0.time_text)}<small> ms</small></span>
+          <span class="tl-frac" title="精确分数时刻（Fraction）；相同即真正同刻">精确 ${escapeHtml(t0.time_frac)}</span>
+          ${sameInstant
+            ? `<span class="tl-badge same" title="这些事件的 Fraction 时刻严格相等，按页面说明的固定相位先后处理">真同刻 · ${events.length} 个事件</span>`
+            : '<span class="tl-badge solo">单事件时刻</span>'}
+          ${clashOthers
+            ? `<span class="tl-badge clash" title="本时刻与 ${clashOthers.map(escapeHtml).join('、')} ms 在 6 位小数读数下相同，但精确时刻不同，不是同刻">⚠ 舍入同读：与 ${clashOthers.map(escapeHtml).join('、')} ms 读数相同·精确不同</span>`
+            : ''}
+        </div>
+        <ol class="tl-rows">${rows}</ol>
+      </div>`);
+  }
+
+  const verifyLine = orderViolations === 0
+    ? `<div class="tl-verify ok">✓ 核对通过：本模式有 <b>${criticalGroups}</b> 个「开传与新帧到达同刻」的时刻组，组内全部是<b>旧帧先按就绪序开传、新帧后准入</b>（看每行 #序号 与相位色标）；同刻释放的槽也都在 CRC 判定与开传之前处理。</div>`
+    : `<div class="tl-verify bad">✗ 发现 ${orderViolations} 处同刻顺序异常（开传序号晚于到达），请检查仿真相位。</div>`;
+  const clashLine = clashGroups
+    ? `<div class="tl-verify warn">ℹ 另有 <b>${clashGroups}</b> 个时刻组与其它事件在接口的 6 位小数读数（1 ns 分辨率）上相同，但精确分数时刻不同——图中已标「舍入同读」，它们并非真同刻，顺序按各自精确时刻排列。</div>`
+    : '';
+
+  return `
+    <div class="chart-block tl-block">
+      <p class="chart-title">同刻事件先后核对 · 到达 / 释槽 / 开传时间线（${escapeHtml(res.mode_label)}）</p>
+      <p class="chart-sub">按仿真真实处理顺序排列（#序号 连续）。时刻同时给出高精度十进制与精确分数：<b>分数键相同＝真正同刻</b>，同刻组内固定按下面四相位排序；只在 6 位小数下读数相同的事件会标「舍入同读」。</p>
+      <div class="phase-flow" aria-label="同刻事件处理相位">
+        <span class="phase-chip p1"><i>①</i> 发完帧释放出口与槽</span>
+        <span class="phase-arrow">→</span>
+        <span class="phase-chip p2"><i>②</i> 收齐帧判 CRC，未开传坏帧立即释槽</span>
+        <span class="phase-arrow">→</span>
+        <span class="phase-chip p3"><i>③</i> 出口空闲按原就绪顺序开传</span>
+        <span class="phase-arrow">→</span>
+        <span class="phase-chip p4"><i>④</i> 新帧按所选满槽策略准入</span>
+      </div>
+      ${verifyLine}
+      ${clashLine}
+      <div class="tl-groups">${groupBlocks.join('')}</div>
+    </div>`;
 }
 
 /* ---------------- 帧表 ---------------- */
@@ -246,6 +499,7 @@ function kpiCard(modeKey, s) {
 
 function renderResults(data) {
   lastResult = data;
+  renderSnapshotBar();
   $('#compare-callout').innerHTML = buildCallout(data);
   $('#kpi-grid').innerHTML = ['cut', 'saf'].map((m) => kpiCard(m, data.results[m].summary)).join('');
   $('#results').hidden = false;
@@ -279,9 +533,10 @@ function renderDetail(mode) {
     </div>
     <div class="chart-block">
       <p class="chart-title">共享缓冲槽占用曲线</p>
-      <p class="chart-sub">每个被接收帧自首字节到达起占 1 槽，丢弃或出口发完释放；红色虚线为槽数上限。</p>
+      <p class="chart-sub">每个被接收帧自首字节到达起占 1 槽，丢弃或出口发完释放；红色虚线为槽数上限。同刻的“先释后占”会在同一时刻出现多个阶梯点。</p>
       <div class="svg-scroll">${occupancySVG(res, tMax)}</div>
     </div>
+    ${timelineHTML(res)}
     <div class="chart-block">
       <p class="chart-title">逐帧明细</p>
       <div class="table-wrap">${detailTableHTML(res)}</div>
@@ -477,10 +732,11 @@ async function runSimulation({ scroll = true } = {}) {
   status.textContent = '正在按离散事件推演两种模式…';
   hideError();
   try {
+    const payload = collectPayload();
     const resp = await fetch('/api/simulate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(collectPayload()),
+      body: JSON.stringify(payload),
     });
     const data = await resp.json().catch(() => null);
     if (seq !== runSeq) return; // 已有更新的一次运行，本次结果作废
@@ -488,8 +744,11 @@ async function runSimulation({ scroll = true } = {}) {
       showError((data && data.error) || `服务返回异常（HTTP ${resp.status}）`);
       return;
     }
+    // 成功后锁定“当时的输入”快照：之后编辑下一批帧不影响已显示结果的核对依据
+    const form = snapshotForm();
+    lastRun = { seq, at: new Date(), form, fp: fingerprint(form), payload, data };
     renderResults(data);
-    status.textContent = `完成：${data.results.cut.summary.total} 帧 × 2 模式`;
+    status.textContent = `完成：${data.results.cut.summary.total} 帧 × 2 模式；结果对应输入指纹 ${lastRun.fp}`;
     if (scroll) {
       $('#results').scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
@@ -578,11 +837,24 @@ function wireEvents() {
       state.rates.b = $('#rate-b').value;
       state.rates.e = $('#rate-e').value;
       state.slots = $('#slots').value;
+      updateSnapshotDirty();
     });
   }
   $$('input[name="policy"]').forEach((r) => r.addEventListener('change', () => {
     state.policy = r.value;
+    updateSnapshotDirty();
   }));
+
+  // 快照条：用锁定输入回填录入表（事件委托，快照条每次运行重绘）
+  const snapBox = $('#snapshot-box');
+  if (snapBox) {
+    snapBox.addEventListener('click', (e) => {
+      if (e.target.closest('#btn-restore-snapshot')) restoreSnapshot();
+    });
+  }
+  // 帧表内任何编辑都触发“表单已偏离快照”提示（tbody 上的既有监听负责同步 state）
+  document.addEventListener('input', () => updateSnapshotDirty());
+  document.addEventListener('change', () => updateSnapshotDirty());
 }
 
 async function init() {

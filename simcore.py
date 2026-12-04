@@ -67,11 +67,27 @@ STATUS_LABELS = {
     ST_EVICTED: "槽满·被抢占丢弃",
 }
 
-# 同刻事件相位：数字越小越先处理
+# 同刻事件相位：数字越小越先进入堆；主循环在每个同刻批次内还会按
+# 「tx_done → rx_done → pump 开传 → arrive 准入」显式分组处理（见 simulate）。
 PHASE_TX_DONE = 0    # 出口发完：释放出口、释放槽
 PHASE_RX_DONE = 1    # 整帧收齐：CRC 判定，坏帧未开传则丢
 PHASE_READY = 2      # 直通模式帧头收齐（仅用于唤醒调度）
 PHASE_ARRIVE = 3     # 新帧首字节到达：申请槽位
+
+# 事件时间线（网页“同刻先后核对”）的事件类型与中文标签
+TL_ARRIVE = "arrive"        # 新帧首字节到达
+TL_TX_DONE = "tx_done"      # 出口发完：释放出口与槽
+TL_RX_DONE = "rx_done"      # 整帧收齐：CRC 判定
+TL_TX_START = "tx_start"    # 出口空闲，按就绪顺序开传
+TL_DROP = "drop"            # 丢弃（坏帧收齐即弃 / 槽满丢新 / 被抢占）
+
+TIMELINE_KIND_LABELS = {
+    TL_ARRIVE: "新帧到达",
+    TL_TX_DONE: "发完·释槽",
+    TL_RX_DONE: "收齐·判 CRC",
+    TL_TX_START: "开始开传",
+    TL_DROP: "丢弃·释槽",
+}
 
 
 class SimError(ValueError):
@@ -302,6 +318,30 @@ def fmt_ms(t: Fraction) -> str:
     return s if s else "0"
 
 
+def fmt_exact(t: Fraction, digits: int = 12) -> str:
+    """把 Fraction 毫秒格式化为精确的十进制字符串（四舍五入到 ``digits`` 位后去尾零）。
+
+    与 ``fmt_ms``/序列化的 6 位小数读数不同，这里保留最多 12 位小数，用于网页上
+    区分“真正同刻”与“四舍五入到 6 位后读数相同”的两个事件；是否真同刻一律以
+    ``Fraction`` 相等（序列化中的 ``group``/``time_frac`` 键）为准。
+    """
+    if t is None:
+        return "—"
+    neg = t < 0
+    t = abs(t)
+    whole, rem = divmod(t.numerator, t.denominator)
+    if rem == 0:
+        return ("-" if neg else "") + str(whole)
+    scale = 10 ** digits
+    scaled_q, scaled_r = divmod(t.numerator * scale, t.denominator)
+    if scaled_r * 2 >= t.denominator:  # 四舍五入
+        scaled_q += 1
+    int_part, frac_part = divmod(scaled_q, scale)
+    frac_text = str(frac_part).zfill(digits).rstrip("0")
+    text = str(int_part) + ("." + frac_text if frac_text else "")
+    return ("-" + text) if neg else text
+
+
 def check_overlap_with_rates(specs: list[FrameSpec], cfg: Config) -> None:
     by_port: dict[int, list[FrameSpec]] = {0: [], 1: []}
     for s in specs:
@@ -373,6 +413,22 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
     # (时刻 ms, 当时占用槽数)；每次占用数变化都记一条，同刻多条按处理顺序排列
     occupancy: list[tuple[Fraction, int]] = [(Fraction(0), 0)]
 
+    # 精确事件时间线：每条记录保存 Fraction 时刻与真实处理序号，
+    # 供网页核对“到达 / 释槽 / 开传”的先后，以及区分真同刻与舍入同读。
+    timeline: list[dict[str, Any]] = []
+
+    def log_event(kind: str, t: Fraction, fid: str | None = None,
+                  detail: str | None = None, **extra: Any) -> None:
+        timeline.append({
+            "seq": len(timeline) + 1,
+            "kind": kind,
+            "t": t,
+            "fid": fid,
+            "detail": detail,
+            "slots_after": used,
+            **extra,
+        })
+
     def record_occupancy(t: Fraction) -> None:
         nonlocal peak_slots
         occupancy.append((t, used))
@@ -428,6 +484,16 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
             f.tx_end = t + dur
             egress_current = f.fid
             schedule(f.tx_end, PHASE_TX_DONE, "tx_done", f.fid)
+            log_event(
+                TL_TX_START, t, f.fid,
+                detail=(
+                    f"出口空闲，按原就绪顺序（可发时刻 {fmt_exact(f.ready_time(mode))} ms）"
+                    f"开传 {f.fid}：{fmt_exact(t)} → {fmt_exact(f.tx_end)} ms，"
+                    f"连续占线 {fmt_exact(dur)} ms（{f.length} 字节 @ {cfg.rate_e} Mbps）；"
+                    "开传后该帧不可再被同刻新帧抢占"
+                ),
+                ready_time=f.ready_time(mode),
+            )
 
     def handle_tx_done(f: Frame, t: Fraction) -> None:
         nonlocal egress_current
@@ -445,12 +511,28 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
             # 出口比入口快：帧已发完但整帧尚未收齐、CRC 未知；
             # 等 rx_done 事件再盖最终结论。
             f.result = "bad_pending_crc"
+        log_event(
+            TL_TX_DONE, t, f.fid,
+            detail=(
+                f"{f.fid} 出口发送完成（{fmt_exact((f.tx_start or t))} → {fmt_exact(t)} ms），"
+                "先释放出口服务器，再释放该帧占用的 1 个共享槽；"
+                + ("CRC 正确，记为好帧送达" if f.result == ST_DELIVERED
+                   else "CRC 已确认为坏，记为坏帧已发完·接收端丢弃" if f.result == ST_BAD_RX_DROP
+                   else "发送先于整帧收齐，CRC 后知，结论待收齐事件补盖")
+            ),
+            status=f.result, crc_ok=f.crc_ok,
+        )
 
     def handle_rx_done(f: Frame, t: Fraction) -> None:
         if not f.admitted or f.dropped:
             return  # 已被抢占丢弃，收齐事件作废
         f.crc_known = True
         if f.crc_ok:
+            log_event(
+                TL_RX_DONE, t, f.fid, crc_ok=True,
+                detail=f"{f.fid} 整帧收齐（{fmt_exact(t)} ms），CRC 正确；"
+                       f"可发时刻 {fmt_exact(f.ready_time(mode))}，交调度按就绪顺序开传",
+            )
             return
         # 坏帧
         if f.tx_start is None:
@@ -458,10 +540,29 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
                 f, t, ST_BAD_PRE_DROP,
                 "CRC 校验失败：整帧收齐后确认是坏帧，且尚未开传，立即丢弃并释放槽位",
             )
+            log_event(
+                TL_RX_DONE, t, f.fid, crc_ok=False, status=ST_BAD_PRE_DROP,
+                detail=f"{f.fid} 整帧收齐，CRC 错误且尚未开传 → 立即丢弃并释放槽位（不进入开传）",
+            )
+            log_event(
+                TL_DROP, t, f.fid, kind_code=ST_BAD_PRE_DROP, crc_ok=False,
+                detail=f"{f.fid} 坏帧收齐即弃，槽位已释放（当前占用 {used}/{cfg.slots}）",
+            )
         elif f.result == "bad_pending_crc":
             # 出口已经发完，当时 CRC 还不知道
             f.result = ST_BAD_RX_DROP
-        # 若正在发送（result 仍是发送中态），tx_done 处理会盖成接收端丢弃
+            log_event(
+                TL_RX_DONE, t, f.fid, crc_ok=False, status=ST_BAD_RX_DROP,
+                detail=f"{f.fid} 整帧收齐，CRC 错误；但出口已发完（CRC 后知），"
+                       "补记「坏帧已发完·接收端丢弃」",
+            )
+        else:
+            # 若正在发送（result 仍是发送中态），tx_done 处理会盖成接收端丢弃
+            log_event(
+                TL_RX_DONE, t, f.fid, crc_ok=False,
+                detail=f"{f.fid} 整帧收齐，CRC 错误；该帧已开传，按非抢占规则不中止，"
+                       "继续按出口线速发完，由接收端丢弃",
+            )
 
     def handle_arrive(f: Frame, t: Fraction) -> None:
         nonlocal used
@@ -470,6 +571,11 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
             occupied.add(f.fid)
             used += 1
             record_occupancy(t)
+            log_event(
+                TL_ARRIVE, t, f.fid, admitted=True,
+                detail=f"{f.fid} 首字节到达（精确 {fmt_exact(t)} ms），槽位未满，"
+                       f"准入并占 1 槽（{used}/{cfg.slots}）",
+            )
             return
 
         # 槽满
@@ -478,6 +584,15 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
                 f, t, ST_FULL_NEW,
                 f"共享缓冲槽已满（{used}/{cfg.slots}），按「丢新帧」策略丢弃 "
                 f"{f.fid}（首字节到达 {fmt_ms(t)} ms）",
+            )
+            log_event(
+                TL_ARRIVE, t, f.fid, admitted=False, status=ST_FULL_NEW,
+                detail=f"{f.fid} 首字节到达恰逢槽满（{used}/{cfg.slots}）；"
+                       "按「丢新帧」策略直接丢弃，不占用槽位",
+            )
+            log_event(
+                TL_DROP, t, f.fid, kind_code=ST_FULL_NEW,
+                detail=f"{f.fid} 槽满丢新（尾丢弃）",
             )
             return
 
@@ -488,6 +603,15 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
                 f"共享缓冲槽已满（{used}/{cfg.slots}），但所有在槽帧都已开传，"
                 "没有可抢占的未开传旧帧，只能丢弃新到帧 " + f.fid,
             )
+            log_event(
+                TL_ARRIVE, t, f.fid, admitted=False, status=ST_FULL_NEW,
+                detail=f"{f.fid} 首字节到达时槽满（{used}/{cfg.slots}），且在槽帧均已开传；"
+                       "抢占策略下无可抢占旧帧，仍丢弃新帧",
+            )
+            log_event(
+                TL_DROP, t, f.fid, kind_code=ST_FULL_NEW,
+                detail=f"{f.fid} 无未开传旧帧可抢占 → 槽满丢新",
+            )
             return
 
         drop_frame(
@@ -497,34 +621,57 @@ def simulate(specs: list[FrameSpec], cfg: Config, mode: str) -> dict[str, Any]:
             f"腾出 1 槽接收新帧 {f.fid}",
         )
         victim.victim_of = f.fid
+        log_event(
+            TL_DROP, t, victim.fid, kind_code=ST_EVICTED, victim_of=f.fid,
+            detail=f"槽满（{cfg.slots} 槽全占），「抢占旧帧」丢弃最旧的未开传帧 "
+                   f"{victim.fid}（首字节 {fmt_exact(victim.t0)} ms，可发时刻 "
+                   f"{fmt_exact(victim.ready_time(mode))} ms），释放其槽位",
+        )
         f.admitted = True
         occupied.add(f.fid)
         used += 1
         record_occupancy(t)
+        log_event(
+            TL_ARRIVE, t, f.fid, admitted=True, evicted=victim.fid,
+            detail=f"{f.fid} 首字节到达，复用 {victim.fid} 刚被抢占腾出的槽准入"
+                   f"（{used}/{cfg.slots}）",
+        )
 
-    # ---------------- 事件主循环：同一时刻成批处理，相位由堆元组保证 ------
+    # ---------------- 事件主循环：同一时刻成批处理，相位顺序固定 ----------
+    # 同刻先后（修复点）：
+    #   1) tx_done  —— 发完的帧先释放出口与槽；
+    #   2) rx_done  —— 对收齐的帧判 CRC，未开传的坏帧立即弃帧释槽；
+    #   3) pump     —— 出口空闲时按原就绪顺序开传（先把该开传的旧帧置为
+    #                  已开传，使其不再可能被同刻新帧抢占）；
+    #   4) arrive   —— 新帧最后按所选满槽策略准入/丢新/抢占。
+    # 若把 pump 放到整批之后（旧实现），同刻到达的新帧会先于旧帧开传被处理，
+    # 抢占策略下会把“本应先开传”的旧帧挤掉。
     while heap:
         t = heap[0][0]
         batch: list[tuple[Fraction, int, int, str, str]] = []
         while heap and heap[0][0] == t:
             batch.append(heapq.heappop(heap))
-        for _t, _phase, _seq, kind, fid in batch:
-            f = by_id[fid]
-            if kind == "tx_done":
-                handle_tx_done(f, t)
-            elif kind == "rx_done":
-                handle_rx_done(f, t)
-            elif kind == "arrive":
-                handle_arrive(f, t)
-            elif kind == "ready":
-                pass  # 帧头收齐仅作为唤醒点，调度统一在批末 pump
+
+        tx_batch = [e for e in batch if e[3] == "tx_done"]
+        rx_batch = [e for e in batch if e[3] == "rx_done"]
+        arrive_batch = [e for e in batch if e[3] == "arrive"]
+        # kind == "ready"（直通帧头收齐）本身无动作，其作用是把循环唤醒到
+        # 帧头收齐时刻；pump 的就绪判定用 ready_time <= t，故不会漏开传。
+
+        for _t, _phase, _seq, _kind, fid in tx_batch:
+            handle_tx_done(by_id[fid], t)
+        for _t, _phase, _seq, _kind, fid in rx_batch:
+            handle_rx_done(by_id[fid], t)
         pump(t)
+        for _t, _phase, _seq, _kind, fid in arrive_batch:
+            handle_arrive(by_id[fid], t)
 
     return {
         "mode": mode,
         "frames": frames,
         "occupancy": occupancy,
         "peak_slots": peak_slots,
+        "timeline": timeline,
     }
 
 
@@ -562,6 +709,31 @@ def _frame_row(f: Frame) -> dict[str, Any]:
         "victim_of": f.victim_of,
         "crc_known": f.crc_known,
         "started": f.tx_start is not None,
+    }
+
+
+def _timeline_row(e: dict[str, Any]) -> dict[str, Any]:
+    t: Fraction = e["t"]
+    frac_key = f"{t.numerator}/{t.denominator}"
+    status = e.get("status")
+    return {
+        "seq": e["seq"],
+        "kind": e["kind"],
+        "kind_label": TIMELINE_KIND_LABELS.get(e["kind"], e["kind"]),
+        "time_ms": _num(t),
+        "time_text": fmt_exact(t, 12),
+        "time_frac": frac_key,
+        # 精确同刻分组键：两个事件 group 相同即 Fraction 严格相等（真同刻）
+        "group": frac_key,
+        "fid": e.get("fid"),
+        "detail": e.get("detail"),
+        "slots_after": e.get("slots_after"),
+        "crc_ok": e.get("crc_ok"),
+        "status": status,
+        "status_label": STATUS_LABELS.get(status or "", status or "") if status else None,
+        "victim_of": e.get("victim_of"),
+        "evicted_fid": e.get("evicted"),
+        "admitted": e.get("admitted"),
     }
 
 
@@ -644,7 +816,9 @@ def serialize_result(sim: dict[str, Any], cfg: Config) -> dict[str, Any]:
     }
 
     return {"mode": mode, "mode_label": MODE_LABELS[mode], "frames": rows,
-            "occupancy": occupancy_points, "summary": summary}
+            "occupancy": occupancy_points,
+            "timeline": [_timeline_row(e) for e in sim["timeline"]],
+            "summary": summary}
 
 
 def run_payload(payload: dict[str, Any]) -> dict[str, Any]:

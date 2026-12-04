@@ -175,6 +175,141 @@ class TestSchedulingAndSlots(unittest.TestCase):
         self.assertEqual(cut['summary']['peak_slots'], 1)
 
 
+class TestSameInstantOrdering(unittest.TestCase):
+    """同刻到达恰逢旧帧可开传：固定相位 释槽→CRC→开传→到达准入。"""
+
+    def _coincidence_payload(self, mode_t, policy=s.POLICY_EVICT_OLD,
+                             new_t=None, slots=1, old_len=1500, new_len=64,
+                             old_crc=True, new_crc=True):
+        # 旧帧 A1 首字节于 0 到达；其“可发时刻”恰好等于新帧 B1 的到达时刻。
+        if mode_t == s.MODE_CUT:
+            coincide = "0.00112"   # 14 字节帧头 @100Mbps
+        else:
+            coincide = "0.12"      # 1500 字节整帧收齐 @100Mbps
+        return {
+            "rates": {"a": "100", "b": "100", "e": "100"},
+            "slots": slots,
+            "policy": policy,
+            "frames": [
+                {"port": "A", "t_ms": "0", "length": old_len, "crc": old_crc},
+                {"port": "B", "t_ms": new_t or coincide, "length": new_len, "crc": new_crc},
+            ],
+        }, coincide
+
+    def test_cut_same_instant_new_arrival_cannot_evict_ready_old(self):
+        payload, t = self._coincidence_payload(s.MODE_CUT)
+        out = s.run_payload(payload)
+        cut = out["results"]["cut"]
+        a1, b1 = row(cut, "A1"), row(cut, "B1")
+        # 修复前：A1 在 0.00112 被 B1 抢占（evicted），B1 晚开传。
+        self.assertEqual(a1["status"], s.ST_DELIVERED)
+        self.assertEqual(a1["tx_start_ms"], 0.00112)
+        self.assertEqual(a1["tx_end_ms"], 0.12112)
+        self.assertEqual(b1["status"], s.ST_FULL_NEW)
+        self.assertIsNone(b1["tx_start_ms"])
+        self.assertIn("所有在槽帧都已开传", b1["drop_reason"])
+        # 时间线同刻组内：A1 开传序号早于 B1 到达/丢弃序号
+        grp = [e for e in cut["timeline"] if e["group"] == "7/6250"]
+        kinds = [(e["seq"], e["kind"], e["fid"]) for e in grp]
+        self.assertLess(next(e["seq"] for e in grp if e["kind"] == s.TL_TX_START and e["fid"] == "A1"),
+                        next(e["seq"] for e in grp if e["kind"] == s.TL_ARRIVE and e["fid"] == "B1"))
+        self.assertEqual([k for _, k, fid in kinds if fid == "A1"], [s.TL_TX_START])
+
+    def test_saf_same_instant_new_arrival_cannot_evict_ready_old(self):
+        payload, t = self._coincidence_payload(s.MODE_SAF)
+        out = s.run_payload(payload)
+        saf = out["results"]["saf"]
+        a1, b1 = row(saf, "A1"), row(saf, "B1")
+        self.assertEqual(a1["status"], s.ST_DELIVERED)
+        self.assertEqual(a1["tx_start_ms"], 0.12)
+        self.assertEqual(a1["tx_end_ms"], 0.24)
+        self.assertEqual(b1["status"], s.ST_FULL_NEW)
+        grp = [e for e in saf["timeline"] if e["group"] == "3/25"]  # 0.12 = 3/25
+        order = [e["kind"] for e in grp]
+        self.assertLess(order.index(s.TL_RX_DONE), order.index(s.TL_TX_START))
+        self.assertLess(order.index(s.TL_TX_START), order.index(s.TL_ARRIVE))
+
+    def test_drop_new_policy_same_instant_old_still_starts_first(self):
+        for mode, expect_start in ((s.MODE_CUT, 0.00112), (s.MODE_SAF, 0.12)):
+            payload, _ = self._coincidence_payload(mode, policy=s.POLICY_DROP_NEW)
+            res = s.run_payload(payload)["results"][mode]
+            a1, b1 = row(res, "A1"), row(res, "B1")
+            self.assertEqual(a1["status"], s.ST_DELIVERED)
+            self.assertEqual(a1["tx_start_ms"], expect_start)
+            self.assertEqual(b1["status"], s.ST_FULL_NEW)
+
+    def test_saf_bad_old_released_by_crc_before_same_instant_arrival(self):
+        # 旧帧 A1 是坏帧，恰在 0.12 收齐；新帧 B1 同刻到达、槽数 1。
+        # 相位 2 判 CRC → 坏帧未开传立即释槽；相位 4 新帧准入并最终送达。
+        payload, _ = self._coincidence_payload(s.MODE_SAF, policy=s.POLICY_DROP_NEW,
+                                                 old_crc=False)
+        out = s.run_payload(payload)
+        saf = out["results"]["saf"]
+        a1, b1 = row(saf, "A1"), row(saf, "B1")
+        self.assertEqual(a1["status"], s.ST_BAD_PRE_DROP)
+        self.assertEqual(a1["drop_time_ms"], 0.12)
+        self.assertIsNone(a1["tx_start_ms"])
+        self.assertEqual(b1["status"], s.ST_DELIVERED)
+        self.assertEqual(b1["tx_start_ms"], 0.12512)  # B1 64B 收齐 = 0.12 + 0.00512
+        grp = [e for e in saf["timeline"] if e["group"] == "3/25"]
+        kinds = [(e["kind"], e["fid"]) for e in grp]
+        self.assertIn((s.TL_RX_DONE, "A1"), kinds)
+        self.assertIn((s.TL_DROP, "A1"), kinds)
+        drop_seq = next(e["seq"] for e in grp if e["kind"] == s.TL_DROP and e["fid"] == "A1")
+        arr_seq = next(e["seq"] for e in grp if e["kind"] == s.TL_ARRIVE and e["fid"] == "B1")
+        self.assertLess(drop_seq, arr_seq)
+
+    def test_two_ready_frames_same_instant_head_starts_then_eviction_wave(self):
+        # 两旧帧同刻就绪（14B，帧头=收齐），出口单服务器只先开传就绪序第一的 A1；
+        # 同刻新帧 A2 到达时，A1 已开传受保护，抢占只能落到仍未开传的 B1。
+        c = cfg(slots=2, policy=s.POLICY_EVICT_OLD)
+        specs = [
+            spec("A1", "A", 0, length=14, crc=True),
+            spec("B1", "B", 0, length=14, crc=True),
+            spec("A2", "A", "0.00112", length=64, crc=True),  # 与 A1 收齐边界相等，允许
+        ]
+        cut = run(specs, c, s.MODE_CUT)
+        a1, b1, a2 = row(cut, "A1"), row(cut, "B1"), row(cut, "A2")
+        self.assertEqual(a1["tx_start_ms"], 0.00112)   # 就绪序 (时刻, 入口A先) 第一
+        self.assertEqual(a1["status"], s.ST_DELIVERED)
+        self.assertEqual(b1["status"], s.ST_EVICTED)
+        self.assertEqual(b1["victim_of"], "A2")
+        self.assertEqual(a2["status"], s.ST_DELIVERED)
+        self.assertEqual(a2["tx_start_ms"], 0.00224)  # A1 14B 发完恰为 0.00224
+
+    def test_timeline_distinguishes_true_same_instant_from_rounded_equal(self):
+        # A1 于 0.12 收齐可发；B1 于 0.1200004 到达：6 位小数读数同为 0.12，
+        # 但 Fraction 精确时刻不同，必须分到两个 group。
+        c = cfg(slots=1, policy=s.POLICY_EVICT_OLD)
+        specs = [
+            spec("A1", "A", 0, length=1500, crc=True),
+            spec("B1", "B", "0.1200004", length=64, crc=True),
+        ]
+        saf = run(specs, c, s.MODE_SAF)
+        tl = saf["timeline"]
+        groups = {}
+        for e in tl:
+            groups.setdefault(e["group"], []).append(e)
+        self.assertIn("3/25", groups)               # 0.12 真同刻组（A1 rx/tx）
+        near_key = next(k for k in groups if k != "3/25" and any(e["fid"] == "B1" for e in groups[k]))
+        b1_arrive = next(e for e in tl if e["kind"] == s.TL_ARRIVE and e["fid"] == "B1")
+        self.assertEqual(b1_arrive["time_ms"], 0.12)          # 序列化 6 位舍入后相同
+        self.assertEqual(b1_arrive["time_text"], "0.1200004")  # 高精度读数不同
+        self.assertNotEqual(b1_arrive["group"], "3/25")       # 精确分组不同
+        self.assertEqual(row(saf, "A1")["tx_start_ms"], 0.12)
+        self.assertEqual(row(saf, "B1")["status"], s.ST_FULL_NEW)
+
+    def test_timeline_seq_is_contiguous_and_chronological(self):
+        payload, _ = self._coincidence_payload(s.MODE_CUT)
+        cut = s.run_payload(payload)["results"]["cut"]
+        seqs = [e["seq"] for e in cut["timeline"]]
+        self.assertEqual(seqs, list(range(1, len(seqs) + 1)))
+        times = [e["time_frac"] for e in cut["timeline"]]
+        # 时间线按时刻非递减（同刻内按固定相位顺序）
+        fracs = [F(e["time_frac"]) for e in cut["timeline"]]
+        self.assertEqual(fracs, sorted(fracs))
+
+
 class TestValidation(unittest.TestCase):
     def test_same_port_overlap_rejected(self):
         payload = {
